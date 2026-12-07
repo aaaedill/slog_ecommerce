@@ -1,4 +1,3 @@
-
 import {
   createContext,
   useEffect,
@@ -18,6 +17,13 @@ export const ShopContext = createContext();
 const ShopContextProvider = ({ children }) => {
 
   const [products, setProducts] = useState([]);
+
+  // Keep the UI informed while the public product catalogue loads.
+  const [productsLoading, setProductsLoading] = useState(true);
+
+  // Stores the most recent product-loading error without discarding
+  // products that were already loaded successfully.
+  const [productsError, setProductsError] = useState(null);
 
   const [cartItems, setCartItems] = useState({});
 
@@ -376,54 +382,117 @@ const ShopContextProvider = ({ children }) => {
   const fetchProducts = useCallback(
     async () => {
 
-      try {
+      setProductsLoading(true);
+      setProductsError(null);
 
-        const res =
-          await axios.get(
-            `${API_URL}/products`,
-            {
-              withCredentials: true
-            }
+      const MAX_ATTEMPTS = 3;
+      let lastError = null;
+
+      for (
+        let attempt = 1;
+        attempt <= MAX_ATTEMPTS;
+        attempt += 1
+      ) {
+
+        try {
+
+          const res =
+            await axios.get(
+              `${API_URL}/products`,
+              {
+                withCredentials: true,
+                timeout: 20000
+              }
+            );
+
+          // Do not replace the current catalogue with an empty array
+          // if the server responds with an unexpected payload.
+          if (
+            !Array.isArray(res.data?.products)
+          ) {
+            throw new Error(
+              "The products API returned an invalid response."
+            );
+          }
+
+          const productData =
+            res.data.products;
+
+          setProducts(productData);
+          setProductsError(null);
+
+          return {
+            success: true,
+            data: productData
+          };
+
+        } catch (err) {
+
+          lastError = err;
+
+          console.warn(
+            `Fetch products attempt ${attempt} of ${MAX_ATTEMPTS} failed:`,
+            err
           );
 
+          // Retry temporary network/server failures. Do not retry
+          // ordinary client errors such as a 400 or 404 response.
+          const status = err?.response?.status;
+          const isRetryable =
+            !err?.response ||
+            status === 408 ||
+            status === 429 ||
+            status >= 500;
 
-        const productData =
-          Array.isArray(
-            res.data?.products
-          )
-            ? res.data.products
-            : [];
+          if (
+            attempt >= MAX_ATTEMPTS ||
+            !isRetryable
+          ) {
+            break;
+          }
 
+          const retryDelay =
+            800 * (2 ** (attempt - 1));
 
-        setProducts(
-          productData
-        );
-
-
-        return {
-          success: true,
-          data: productData
-        };
-
-      } catch (err) {
-
-        console.log(
-          "Fetch products error:",
-          err
-        );
-
-
-        setProducts([]);
-
-
-        return {
-          success: false,
-          error: err
-        };
+          await new Promise((resolve) => {
+            setTimeout(resolve, retryDelay);
+          });
+        }
       }
+
+      console.error(
+        "Unable to load products after retries:",
+        lastError
+      );
+
+      // IMPORTANT: preserve previously loaded products when a
+      // refresh fails. A temporary API issue must not make the
+      // storefront appear to have no products.
+      setProductsError(
+        lastError?.message ||
+        "Unable to load products. Please try again."
+      );
+
+      return {
+        success: false,
+        error: lastError
+      };
 
     },
     []
+  );
+
+  // Ensure the loading flag is cleared after success or failure.
+  // This wrapper is kept separate so every return path is covered.
+  const fetchProductsWithLoading = useCallback(
+    async () => {
+      try {
+        return await fetchProducts();
+      } finally {
+        setProductsLoading(false);
+      }
+    },
+    [fetchProducts]
   );
 
 
@@ -433,9 +502,9 @@ const ShopContextProvider = ({ children }) => {
 
   useEffect(() => {
 
-    fetchProducts();
+    fetchProductsWithLoading();
 
-  }, [fetchProducts]);
+  }, [fetchProductsWithLoading]);
 
 
   // =========================================================
@@ -836,7 +905,7 @@ const ShopContextProvider = ({ children }) => {
   // expected by the existing CSRF middleware.
   //
   // The backend endpoint returns the token in its JSON body
-  // and stores it in the readable XSRF-TOKEN cookie.
+  // and stores the token in the readable XSRF-TOKEN cookie.
   // =========================================================
 
   const getCSRFToken = async () => {
@@ -2219,7 +2288,9 @@ const ShopContextProvider = ({ children }) => {
         logoutUser,
 
         products,
-        fetchProducts,
+        productsLoading,
+        productsError,
+        fetchProducts: fetchProductsWithLoading,
 
         cartItems,
         orders,
